@@ -39,6 +39,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
+import java.nio.ByteBuffer
 
 // ---- Colori Flake: viola e nero ----
 private val Ink = Color(0xFF0B0B10)
@@ -62,6 +66,15 @@ private val FlakeColors = darkColorScheme(
 // ---- Dati ----
 data class Server(val name: String, val host: String, val port: Int)
 
+data class ServerStatus(
+    val motd: String,
+    val protocol: String,
+    val version: String,
+    val players: String,
+    val maxPlayers: String,
+    val pingMs: Long,
+)
+
 object ServerStore {
     private const val PREFS = "flake"
     private const val KEY = "servers"
@@ -80,6 +93,56 @@ object ServerStore {
     }
 }
 
+// ---- Ping Bedrock (RakNet "unconnected ping"), senza librerie esterne ----
+object Ping {
+    private val MAGIC: ByteArray = intArrayOf(
+        0x00, 0xFF, 0xFF, 0x00, 0xFE, 0xFE, 0xFE, 0xFE,
+        0xFD, 0xFD, 0xFD, 0xFD, 0x12, 0x34, 0x56, 0x78,
+    ).map { it.toByte() }.toByteArray()
+
+    fun query(host: String, port: Int, timeoutMs: Int = 3000): Result<ServerStatus> = runCatching {
+        DatagramSocket().use { socket ->
+            socket.soTimeout = timeoutMs
+            val addr = InetAddress.getByName(host)
+            val start = System.currentTimeMillis()
+
+            val req = ByteBuffer.allocate(33)
+            req.put(1.toByte())          // ID: unconnected ping
+            req.putLong(start)           // timestamp
+            req.put(MAGIC)               // magic RakNet
+            req.putLong(2L)              // guid del client
+            val out = req.array()
+            socket.send(DatagramPacket(out, out.size, addr, port))
+
+            val inBuf = ByteArray(2048)
+            val reply = DatagramPacket(inBuf, inBuf.size)
+            socket.receive(reply)
+            val ping = System.currentTimeMillis() - start
+
+            val data = ByteBuffer.wrap(inBuf, 0, reply.length)
+            val id = data.get().toInt() and 0xFF
+            require(id == 0x1C) { "Risposta non valida" }
+            data.getLong()               // timestamp
+            data.getLong()               // guid del server
+            val magic = ByteArray(16)
+            data.get(magic)
+            val len = data.getShort().toInt() and 0xFFFF
+            val str = ByteArray(len)
+            data.get(str)
+
+            val p = String(str, Charsets.UTF_8).split(";")
+            ServerStatus(
+                motd = p.getOrElse(1) { "" },
+                protocol = p.getOrElse(2) { "?" },
+                version = p.getOrElse(3) { "?" },
+                players = p.getOrElse(4) { "?" },
+                maxPlayers = p.getOrElse(5) { "?" },
+                pingMs = ping,
+            )
+        }
+    }
+}
+
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -95,10 +158,32 @@ class MainActivity : ComponentActivity() {
 fun FlakeApp(ctx: Context) {
     val servers = remember { mutableStateListOf<Server>().also { it.addAll(ServerStore.load(ctx)) } }
     var selected by remember { mutableStateOf<Server?>(null) }
-    var running by remember { mutableStateOf(false) }
+    var status by remember { mutableStateOf("") }
+    var loading by remember { mutableStateOf(false) }
     var showAdd by remember { mutableStateOf(false) }
 
     fun persist() = ServerStore.save(ctx, servers.toList())
+
+    fun check(s: Server) {
+        loading = true
+        status = "Controllo in corso..."
+        Thread {
+            val r = Ping.query(s.host, s.port)
+            status = r.fold(
+                onSuccess = { st ->
+                    "Online · ${st.pingMs} ms\n" +
+                        "${st.players}/${st.maxPlayers} giocatori\n" +
+                        "Versione ${st.version} (protocollo ${st.protocol})\n" +
+                        st.motd
+                },
+                onFailure = {
+                    "Nessuna risposta da ${s.host}:${s.port}. " +
+                        "Controlla indirizzo e porta, oppure il server potrebbe essere spento."
+                },
+            )
+            loading = false
+        }.start()
+    }
 
     Scaffold(
         containerColor = Ink,
@@ -150,7 +235,10 @@ fun FlakeApp(ctx: Context) {
                         ),
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clickable { selected = s },
+                            .clickable {
+                                selected = s
+                                status = ""
+                            },
                     ) {
                         Row(
                             Modifier.padding(16.dp),
@@ -162,7 +250,10 @@ fun FlakeApp(ctx: Context) {
                             }
                             TextButton(onClick = {
                                 servers.remove(s)
-                                if (selected == s) selected = null
+                                if (selected == s) {
+                                    selected = null
+                                    status = ""
+                                }
                                 persist()
                             }) { Text("Elimina", color = VioletLight) }
                         }
@@ -170,6 +261,7 @@ fun FlakeApp(ctx: Context) {
                 }
             }
 
+            val sel = selected
             Column(
                 Modifier
                     .fillMaxWidth()
@@ -180,9 +272,9 @@ fun FlakeApp(ctx: Context) {
                 Text("Stato", color = TextDim, fontSize = 12.sp)
                 Text(
                     when {
-                        selected == null -> "Seleziona un server."
-                        running -> "Pronto su ${selected!!.name}. (v0.1: il collegamento di rete arriva nella prossima versione)"
-                        else -> "${selected!!.name} selezionato."
+                        sel == null -> "Seleziona un server."
+                        status.isNotEmpty() -> status
+                        else -> "${sel.name} selezionato. Premi \"Controlla server\"."
                     },
                     color = TextMain,
                     modifier = Modifier.padding(top = 4.dp),
@@ -190,13 +282,13 @@ fun FlakeApp(ctx: Context) {
             }
 
             Button(
-                onClick = { if (selected != null) running = !running },
-                enabled = selected != null,
+                onClick = { if (sel != null) check(sel) },
+                enabled = sel != null && !loading,
                 colors = ButtonDefaults.buttonColors(containerColor = Violet),
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(bottom = 24.dp),
-            ) { Text(if (running) "Ferma" else "Avvia") }
+            ) { Text(if (loading) "Controllo..." else "Controlla server") }
         }
     }
 
